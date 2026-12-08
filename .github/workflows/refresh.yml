@@ -2,12 +2,18 @@ name: Refresh rates
 
 on:
   schedule:
-    # 13:40 UTC on weekdays — FRED posts the Optimal Blue update around 07:00 CST.
+    # Three attempts a day on weekdays. FRED posts the Optimal Blue update
+    # around 07:00 CST; the extra two runs exist because a single daily attempt
+    # meant one stalled request cost a whole day, and in Nov 2026 a run of them
+    # cost four weeks.
     - cron: "40 13 * * 1-5"
+    - cron: "40 17 * * 1-5"
+    - cron: "40 21 * * 1-5"
   workflow_dispatch:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: refresh
@@ -31,8 +37,6 @@ jobs:
       - name: Commit if the data moved
         run: |
           git add rates.json
-          # --cached, because plain `git diff` ignores an untracked file and the
-          # very first run would look like "no change" and publish nothing.
           if git diff --cached --quiet -- rates.json; then
             echo "No change since the last run."
             exit 0
@@ -42,3 +46,20 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "Rates as of ${AS_OF}"
           git push
+
+      - name: Fail if the published data has gone stale
+        run: python check_fresh.py
+
+      - name: Open an issue so the failure is noticed
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          EXISTING=$(gh issue list --state open --label rates-outage --limit 1 --json number --jq '.[0].number')
+          BODY="Run ${GITHUB_RUN_ID} failed: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}. The app keeps serving the last good rates.json, so it still works, but the rates it shows are frozen until this is fixed."
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --body "$BODY"
+          else
+            gh label create rates-outage --color B60205 --description "The daily rates feed is failing" 2>/dev/null || true
+            gh issue create --title "Rates feed is failing" --label rates-outage --body "$BODY"
+          fi
