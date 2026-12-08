@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Build rates.json for the Monthly iOS app from the Optimal Blue indices on FRED.
 
-Run daily by .github/workflows/refresh.yml. Needs FRED_KEY in the environment.
+Run three times a day by .github/workflows/refresh.yml. FRED_KEY is optional
+but strongly wanted: with it the feed has two independent paths to the data.
 Writes nothing and exits non-zero on any problem, so a bad run leaves the last
 good rates.json in place rather than publishing junk to the app.
 """
@@ -37,8 +38,8 @@ def _get(url: str) -> bytes:
     """GET with retries.
 
     FRED's graph CSV export intermittently stalls -- a single read timeout on
-    2026-11-05 skipped a day of rates. One attempt is not enough; these are
-    cheap requests and the job runs once a day.
+    2026-11-05 skipped a day of rates, and the stall then persisted for four
+    weeks. One attempt is not enough; these are cheap requests.
     """
     req = urllib.request.Request(url, headers={"User-Agent": "monthly-rates/1.0"})
     last = None
@@ -68,13 +69,13 @@ def _point(day: str, raw: str) -> dict | None:
 
 
 def fetch_csv(series_id: str, start: str) -> list[dict]:
-    """FRED's graph CSV export. Needs no API key, which is why it is tried first."""
+    """FRED's graph CSV export. Needs no API key."""
     q = urllib.parse.urlencode({"id": series_id, "cosd": start})
     text = _get(f"{CSV}?{q}").decode("utf-8-sig", "replace")
 
     rows = [r for r in text.splitlines() if r.strip()]
     if len(rows) < 2:
-        raise RuntimeError(f"{series_id}: CSV had {len(rows)} line(s)")
+        raise RuntimeError(f"CSV had {len(rows)} line(s)")
 
     points = []
     for row in rows[1:]:                      # row 0 is the header
@@ -87,7 +88,7 @@ def fetch_csv(series_id: str, start: str) -> list[dict]:
 
 
 def fetch_api(series_id: str, start: str, key: str) -> list[dict]:
-    """The documented FRED API. Used only if the keyless CSV export fails."""
+    """The documented FRED API, on a different host from the CSV export."""
     q = urllib.parse.urlencode(
         {
             "series_id": series_id,
@@ -106,21 +107,36 @@ def fetch_api(series_id: str, start: str, key: str) -> list[dict]:
 
 
 def fetch(series_id: str, key: str) -> list[dict]:
-    start = (date.today() - timedelta(days=LOOKBACK_DAYS)).isoformat()
-    try:
-        points = fetch_csv(series_id, start)
-        if len(points) >= 30:
-            print(f"{series_id}: {len(points)} observations via keyless CSV export")
-            return points
-        raise RuntimeError(f"CSV export returned only {len(points)} observations")
-    except Exception as e:
-        if not key:
-            raise RuntimeError(f"{series_id}: {e}; and no FRED_KEY is set to fall back on") from e
-        print(f"{series_id}: CSV export unusable ({e}); falling back to the FRED API", file=sys.stderr)
+    """Two independent paths to the same numbers.
 
-    points = fetch_api(series_id, start, key)
-    print(f"{series_id}: {len(points)} observations via the FRED API")
-    return points
+    The keyless CSV export stalled for four straight weeks in Nov 2026 and the
+    feed went stale without anyone noticing. When a key is configured the
+    documented API goes first -- it is a different host, and it is the
+    interface the St. Louis Fed asks automated clients to use. The CSV export
+    stays as the fallback so the feed still works if the key is ever revoked.
+    """
+    start = (date.today() - timedelta(days=LOOKBACK_DAYS)).isoformat()
+    attempts = []
+
+    if key:
+        order = [("FRED API", lambda: fetch_api(series_id, start, key)),
+                 ("keyless CSV export", lambda: fetch_csv(series_id, start))]
+    else:
+        order = [("keyless CSV export", lambda: fetch_csv(series_id, start))]
+
+    for label, call in order:
+        try:
+            points = call()
+            if len(points) >= 30:
+                print(f"{series_id}: {len(points)} observations via the {label}")
+                return points
+            attempts.append(f"{label} returned only {len(points)} observations")
+        except Exception as e:                # noqa: BLE001 -- try the next source
+            attempts.append(f"{label}: {e}")
+        print(f"{series_id}: {attempts[-1]}", file=sys.stderr)
+
+    hint = "" if key else "; set FRED_KEY to add the API as a second source"
+    raise RuntimeError(f"{series_id}: every source failed ({'; '.join(attempts)}){hint}")
 
 
 def value_nearest(points: list[dict], target: date) -> float:
@@ -152,8 +168,9 @@ def pack(feed_id: str, series_id: str, name: str, term: int, key: str) -> dict:
 
 
 def main() -> int:
-    # Optional: only needed if FRED's keyless CSV export stops working.
     key = os.environ.get("FRED_KEY", "").strip()
+    if not key:
+        print("FRED_KEY is not set: running with a single source.", file=sys.stderr)
 
     try:
         products = [pack(fid, sid, name, term, key) for fid, sid, name, term in SERIES]
